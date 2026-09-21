@@ -1,4 +1,5 @@
 #include <zip/util/logger.h>
+#include <zip/util/util.h>
 
 #include <zip/network/erpc_transport.h>
 
@@ -116,15 +117,17 @@ uint8_t select_local_rpc_id() {
 // Tries repeatedly to connect and caches the successful session
 int try_connect_session(const std::string& cache_key, const std::string& remote_uri, uint8_t remote_rpc_id) {
     const auto session = erpc_transport_factory::rpc_->create_session(remote_uri, remote_rpc_id);
-    constexpr int kMaxConnectAttempts = 200;
-    for (int i = 0; i < kMaxConnectAttempts; i++) {
+    
+    const auto deadline = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(MAX_CONNECT_ATTEMPTS * CONNECT_RETRY_INTERVAL_MS);
+    do {
         if (erpc_transport_factory::rpc_->is_connected(session)) {
             erpc_transport_factory::session_cache_.emplace(cache_key, session);
             return session;
         }
         erpc_transport_factory::run_event_loop_once();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
+        zip::util::relax();
+    } while (std::chrono::steady_clock::now() < deadline);
     return -1;
 }
 
