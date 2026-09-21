@@ -44,7 +44,7 @@ To test its functionality, we include two small microbenchmarks:
 * **Append Benchmark** -- Deploys a `Zipper`, two `storage` replicas, one `proxy` through which the append benchmark is run, and a `subscriber module`.
 * **Lock Service Benchmark** -- Substitutes the proxy and subscriber by the Lock Service implementation depicted in the paper.
 
-> Note: Due to the cleanups at the end of each run. 
+> Note: Due to the cleanups at the end of each run, both experiments return with error codes.
 > This is normal behavior as long as the results of each benchmark are printed accordingly
 ### Append Benchmark
 
