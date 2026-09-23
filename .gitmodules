@@ -1,0 +1,20 @@
+[submodule "rdma"]
+	path = rdma
+	url = https://github.com/JRafaelSoares/ZipLogAE
+	branch = rdma
+[submodule "retwis"]
+	path = retwis
+	url = https://github.com/JRafaelSoares/ZipLogAE
+	branch = retwis
+[submodule "tcp"]
+	path = tcp
+	url = https://github.com/JRafaelSoares/ZipLogAE
+	branch = tcp
+[submodule "ziperpc"]
+	path = ziperpc
+	url = https://github.com/JRafaelSoares/ZipLogAE
+	branch = ziperpc
+[submodule "zipkvs"]
+	path = zipkvs
+	url = https://github.com/JRafaelSoares/ZipLogAE
+	branch = zipkvs
