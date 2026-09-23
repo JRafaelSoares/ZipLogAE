@@ -135,11 +135,11 @@ gsn_t position::insert(void* data, uint32_t data_length, uint32_t close, int fd)
     current_->data_length = data_length;
     current_->set.store(true, std::memory_order_release);
 
-    /*
+
     if (write(fd, data, data_length) != data_length) {
         logger.info("Writing less bytes than expected");
     }
-    */
+
 
     // return the GSN for this entry
     return current_->gsn;
@@ -206,6 +206,44 @@ entry_t* iterator::next_entry() {
     auto result = current_;
     current_ = nullptr;
     return result;
+}
+
+entry_t* iterator::next_entry(gsn_t modulus, gsn_t residue) {
+    while (true) {
+        // if we don't have an entry under consideration
+        // obtain the next one from the log
+        if (current_ == nullptr) {
+            // if there are no entries available then return
+            if (entry_index_ >= current_entries_ && entry_index_ >=
+                    (current_entries_ = log_.num_entries_.load(std::memory_order_acquire))) {
+                return nullptr;
+            }
+
+            // advance the block iterator, if needed
+            auto block = entry_index_ / zip::consts::NUM_ENTRIES_PER_BLOCK;
+            while (block > block_index_) { block_index_++; block_++; }
+
+            // obtain the current entry
+            auto index = entry_index_++ % zip::consts::NUM_ENTRIES_PER_BLOCK;
+            current_ = &(*block_)->operator[](index);
+        }
+
+        // the GSN of this entry was assigned when its slot was created, and the
+        // acquire load above pairs with the release that published it, so an
+        // entry belonging to another reader can be skipped right away
+        if (current_->gsn % modulus != residue) {
+            current_ = nullptr;
+            continue;
+        }
+
+        // if the entry hasn't been received yet then return
+        if (!current_->set.load(std::memory_order_acquire)) return nullptr;
+
+        // save the current entry and reset the pointer
+        auto result = current_;
+        current_ = nullptr;
+        return result;
+    }
 }
 
 } // namespace zip::storage

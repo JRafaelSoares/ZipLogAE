@@ -170,14 +170,38 @@ subscriber_threads_(subscriber_cpus.size()), timeout_(timeout) {
                         return;
                     }
 
+                    // the subscriber's own thread index decides which of this
+                    // server's subscriber threads talks to it
+                    //
+                    // NOTE: this must not depend on the order in which the
+                    //       intro messages arrive: entries are sharded across
+                    //       the subscriber threads by `gsn % subscriber_threads_`
+                    //       and every replica has to map a GSN to the *same*
+                    //       thread of the subscriber, otherwise the copies of an
+                    //       entry are delivered to different threads, none of
+                    //       which ever collects enough of them to deliver it
+                    if (intro.erpc_index == 0 || intro.erpc_index > subscriber_threads_) {
+                        logger.warn("Could not add subscriber (", intro.subscriber_id, "): thread index ", intro.erpc_index,
+                                    " is out of range for ", subscriber_threads_, " subscriber threads");
+                        return;
+                    }
+                    auto index = intro.erpc_index - 1;
+
                     // add the subscriber send queue to the map
                     auto it = connecting.try_emplace(intro.subscriber_id).first;
                     auto& queues = it->second;
-                    queues.emplace_back(transport_->create_send_endpoint(intro.address, network::SUBSCRIBER_SERVER_OFFSET + intro.erpc_index));
+                    if (queues.empty()) queues.resize(subscriber_threads_);
+                    if (queues[index] != nullptr) {
+                        logger.warn("Could not add subscriber (", intro.subscriber_id, "): thread index ", intro.erpc_index, " is already connected");
+                        return;
+                    }
+
+                    queues[index] = transport_->create_send_endpoint(intro.address, network::SUBSCRIBER_SERVER_OFFSET + intro.erpc_index);
                     logger.info("Issuing message to subscriber");
-                    queues.back()->send(&intro_, intro_.length());
-                    // if the number of queues is correct, add the subscriber
-                    if (queues.size() == subscriber_threads_) {
+                    queues[index]->send(&intro_, intro_.length());
+
+                    // if every one of the subscriber's threads has connected, add the subscriber
+                    if (std::ranges::none_of(queues, [] (auto& queue) { return queue == nullptr; })) {
                         // add the subscriber to the state for the corresponding thread
                         logger.info("Established connection with subscriber (", intro.subscriber_id, ")");
                         for (uint32_t i = 0; i < subscriber_threads_; i++) {
@@ -387,6 +411,9 @@ void storage::subscriber(uint32_t index, uint32_t erpc_index) {
     uint32_t num_entries = 0, data_length = 0;
     auto now = std::chrono::high_resolution_clock::now(), next_flush = now + timeout_;
 
+    // whether we have already warned about dropping entries
+    bool warned = false;
+
     // flush the log entries out to the subscribers
     auto flush = [&] () {
         // prepare the message to send
@@ -396,6 +423,14 @@ void storage::subscriber(uint32_t index, uint32_t erpc_index) {
 
         // send the message to all subscribers
         auto lock = std::unique_lock(mutex);
+
+        // an unconnected subscriber is silent otherwise: the entries are
+        // dropped here and the subscriber simply never receives anything
+        if (subscribers.empty() && !warned) {
+            warned = true;
+            logger.warn("Dropping log entries for subscriber thread ", index, " as no subscriber is connected");
+        }
+
         for (auto& [_, queue]: subscribers) {
             queue->send(**batch, entries.length());
         }
@@ -412,31 +447,29 @@ void storage::subscriber(uint32_t index, uint32_t erpc_index) {
         zip::util::relax();
 
 
-        // try to get the next entry from the log
-        if (auto next = iterator.next_entry()) {
-            if (next->gsn % subscriber_threads_ == index) {
-                // if the entry cannot fit into the current batch, then flush it
-                if (data_length + sizeof(zip::api::subscriber_log_entries::entry_t) + next->data_length > zip::consts::MAX_PAYLOAD) {
-                    flush();
-                    next_flush = std::chrono::high_resolution_clock::now() + timeout_;
-                }
-
-                // serialize the entry into the current batch
-                auto& entries = (*batch)->as<zip::api::subscriber_log_entries>();
-                auto& entry = *reinterpret_cast<zip::api::subscriber_log_entries::entry_t*>(entries.entries + data_length);
-                entry.client_id = next->client_id;
-                entry.data_length = next->data_length;
-                entry.gsn = next->gsn;
-                if (next->data_length > sizeof(uintptr_t)) {
-                    std::memcpy(entry.data, reinterpret_cast<void*>(next->data), next->data_length);
-                } else if (next->data_length > 0) {
-                    std::memcpy(entry.data, &(next->data), next->data_length);
-                }
-
-                // update the number of entries
-                data_length += entry.length();
-                num_entries++;
+        // try to get the next entry of this thread from the log
+        if (auto next = iterator.next_entry(subscriber_threads_, index)) {
+            // if the entry cannot fit into the current batch, then flush it
+            if (data_length + sizeof(zip::api::subscriber_log_entries::entry_t) + next->data_length > zip::consts::MAX_PAYLOAD) {
+                flush();
+                next_flush = std::chrono::high_resolution_clock::now() + timeout_;
             }
+
+            // serialize the entry into the current batch
+            auto& entries = (*batch)->as<zip::api::subscriber_log_entries>();
+            auto& entry = *reinterpret_cast<zip::api::subscriber_log_entries::entry_t*>(entries.entries + data_length);
+            entry.client_id = next->client_id;
+            entry.data_length = next->data_length;
+            entry.gsn = next->gsn;
+            if (next->data_length > sizeof(uintptr_t)) {
+                std::memcpy(entry.data, reinterpret_cast<void*>(next->data), next->data_length);
+            } else if (next->data_length > 0) {
+                std::memcpy(entry.data, &(next->data), next->data_length);
+            }
+
+            // update the number of entries
+            data_length += entry.length();
+            num_entries++;
         }
 
         // flush the batch if the timer is expired

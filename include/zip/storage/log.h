@@ -169,6 +169,21 @@ public:
      */
     entry_t* next_entry();
 
+    /**
+     * Try to get the next entry from the log whose GSN
+     * satisfies `gsn % modulus == residue`.
+     *
+     * Entries that do not satisfy it are skipped without waiting for their
+     * data to be received, as the GSN of an entry is assigned when its slot
+     * is created and is therefore known well before the data arrives.
+     *
+     * @param modulus number of readers sharing this log
+     * @param residue index of this reader among them
+     *
+     * @return pointer to an entry from the log
+     */
+    entry_t* next_entry(gsn_t modulus, gsn_t residue);
+
 private:
 
     /** reference to the log for this iterator */
