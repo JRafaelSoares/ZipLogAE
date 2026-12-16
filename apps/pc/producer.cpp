@@ -188,7 +188,8 @@ void producer_thread(zip::network::manager& manager,
         std::string addr,
         uint16_t por,
         int64_t rate,
-        uint32_t siz)
+        uint32_t siz,
+        uint32_t out)
 {
     transport.set_local_rpc_id_(0);
 
@@ -237,6 +238,22 @@ void producer_thread(zip::network::manager& manager,
         total_sent++;
     };
 
+    // the client hand shakes with the ordering and the storage servers on its
+    // own thread, and requests appended before that is done only pile up ---
+    // starting the schedule here would bill that whole setup to the first
+    // window worth of requests
+    client.wait_until_ready();
+
+    // how many requests this producer keeps in flight, which cannot exceed the
+    // number of buffers as a request holds one until its response arrives
+    //
+    // a window of one gives a closed loop, where the next request is only
+    // issued once the response of the previous one has been received and the
+    // issue rate is therefore dictated by the latency of a request; a wider
+    // one lets the requests be issued on schedule regardless of when the
+    // responses come back
+    const uint64_t window = std::min<uint64_t>(out, inflight.size());
+
     // statistics about how well the requested rate was followed
     const int64_t period = rate > 0 ? 1000000000 / rate : 0;
     uint64_t late = 0, stalled = 0;
@@ -264,9 +281,9 @@ void producer_thread(zip::network::manager& manager,
             lag = std::chrono::duration_cast<std::chrono::nanoseconds>(now - deadline).count();
         }
 
-        // if every buffer is still in flight then the system is not able to
-        // keep up with the requested rate and we have to wait for a response
-        if (tail - head == inflight.size()) {
+        // if the window is full then the system is not able to keep up with
+        // the requested rate and we have to wait for a response
+        if (tail - head == window) {
             stalled++;
             zip::util::relax();
             continue;
@@ -298,12 +315,13 @@ void producer_thread(zip::network::manager& manager,
 
     {
         std::lock_guard<std::mutex> lock(stats_mutex);
+        std::cout << "[producer]: window: " << window << " request(s) in flight (requested " << out << ", " << inflight.size() << " buffers available)" << std::endl;
         std::cout << "[producer]: Issue rate: " << total_sent / duration << " msg/s (requested " << rate << " msg/s)" << std::endl;
         std::cout << "[producer]: Ack rate: " << total_acked / duration << " msg/s" << std::endl;
         std::cout << "[producer]: sent " << total_sent << ", acked " << total_acked << ", in flight at the end " << (tail - head) << std::endl;
         std::cout << "[producer]: schedule: " << late << " requests sent more than one period late, "
                   << "mean lag " << (total_sent > 0 ? lag_sum / static_cast<int64_t>(total_sent) : 0) << " ns, "
-                  << "max lag " << lag_max << " ns, " << stalled << " stalls with no free buffer" << std::endl;
+                  << "max lag " << lag_max << " ns, " << stalled << " stalls with a full window" << std::endl;
         std::cout << "[producer]: latency metrics \n"
                   << "[producer]: percentile latencies \n"
                   << "\tp50: " << p50 << "\n"
@@ -328,6 +346,7 @@ void start_server(cxxopts::ParseResult& options) {
 
     auto rate = options["rate"].as<int64_t>();
     auto siz = options["size"].as<uint32_t>();
+    auto out = options["outstanding"].as<uint32_t>();
 
     auto subid = options["subscriber_id"].as<subscriber_t>();
     auto nss = options["subscriber_cpus"].as<std::vector<uint16_t>>();
@@ -360,7 +379,7 @@ void start_server(cxxopts::ParseResult& options) {
     sleep(10);
 
     threads.emplace_back(producer_thread, std::ref(manager), std::ref(*transport), std::ref(timestamps), producer_latency,  ord,
-        cid, sid, fal, min_fraction, max_fraction, ccpu, servers, addr, por, rate, siz);
+        cid, sid, fal, min_fraction, max_fraction, ccpu, servers, addr, por, rate, siz, out);
 
     if (options.count("producer_cpu") != 0) {
         zip::util::pin_thread(threads.back(), options["producer_cpu"].as<uint16_t>());
@@ -397,6 +416,7 @@ int main(int argc, char* argv[]) {
     options.add_options("Server")
         ("consumer_cpu", "CPU for running the consumer loop, left unpinned if not given.", cxxopts::value<uint16_t>())
         ("duration", "Time to run the experiment for in seconds.", cxxopts::value<uint32_t>()->default_value("10"))
+        ("outstanding", "Number of requests kept in flight, capped by the number of buffers. One gives a closed loop, where each request waits for the response of the previous one.", cxxopts::value<uint32_t>()->default_value(std::to_string(zip::consts::MAX_OUTSTANDING)))
         ("producer_cpu", "CPU for running the producer loop, left unpinned if not given.", cxxopts::value<uint16_t>())
         ("rate", "Requests per second issued by the stub", cxxopts::value<int64_t>()->default_value("50000"))
         ("size", "Size of the payload in bytes.", cxxopts::value<uint32_t>()->default_value("1024"))
@@ -429,6 +449,13 @@ int main(int argc, char* argv[]) {
         if (   result.count("subscriber_cpus") == 0
             || result.count("subscriber_id")   == 0
             || result.count("servers")         == 0) {
+            std::cerr << options.help() << std::endl;
+            std::exit(1);
+        }
+
+        // verify that at least one request can be in flight
+        if (result["outstanding"].as<uint32_t>() == 0) {
+            std::cerr << "Error: at least one request has to be outstanding" << std::endl;
             std::cerr << options.help() << std::endl;
             std::exit(1);
         }

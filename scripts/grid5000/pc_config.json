@@ -1,21 +1,23 @@
 {
   "order" : {
-    "addr" : ["172.16.66.108"],
+    "addr" : ["172.16.66.26"],
     "cpu" : 0,
     "port" : 31850
   },
   "storage": {
-    "addr" : ["172.16.66.110", "172.16.66.114"],
+    "addr" : ["172.16.66.27", "172.16.66.28"],
     "port" : 31860,
     "client_cpus" : [0, 1, 2, 3, 4, 5, 6, 7],
     "subscriber_cpus" : [8, 9, 10, 11, 12, 13, 14, 15],
     "timeout" : 0
   },
   "pc": {
-    "addr" : ["172.16.66.116"],
+    "addr" : ["172.16.66.29"],
     "port" : 31860,
     "client_cpu" : 0,
-    "subscriber_cpus" : [1, 2, 3, 4, 5, 6, 7, 8]
+    "subscriber_cpus" : [1, 2, 3, 4, 5, 6, 7, 8],
+    "producer_cpu" : 9,
+    "consumer_cpu" : 10
   },
   "failures" : 1
 }

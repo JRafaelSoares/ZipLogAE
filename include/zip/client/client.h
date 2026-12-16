@@ -56,6 +56,17 @@ public:
     );
 
     /**
+     * Wait until this client is connected to the ordering server and to
+     * every storage server, and is therefore able to send requests.
+     *
+     * NOTE: the constructor returns as soon as the processing thread has been
+     *       started, and that thread hand shakes with the servers before it
+     *       begins to process requests. Requests appended before that only
+     *       pile up, so anything that measures them has to wait here first.
+     */
+    void wait_until_ready();
+
+    /**
      * Stop the client.
      */
     void stop();

@@ -470,6 +470,12 @@ void storage::subscriber(uint32_t index, uint32_t erpc_index) {
             // update the number of entries
             data_length += entry.length();
             num_entries++;
+        } else {
+            // this thread owns an eRPC endpoint but never polls a receive
+            // endpoint, so its event loop would otherwise only ever run while
+            // it is sending --- the completions and the credit returns of the
+            // messages it has in flight have to be serviced here as well
+            network::erpc_transport_factory::run_event_loop_once();
         }
 
         // flush the batch if the timer is expired

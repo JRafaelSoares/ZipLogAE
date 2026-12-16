@@ -342,7 +342,7 @@ class AppendBench(AdminCommand):
         sleep(4)
 
         start_append_client(self.deployment_config, self.config, exp_config, self.connections, int(args.num_clients))
-        sleep(args.runtime*2)
+        sleep(30)
 
         # Stop all executions
         self.stop_connection_execution()
@@ -415,7 +415,7 @@ class PCBench(AdminCommand):
         sleep(4)
 
         start_producer_consumer(self.deployment_config, self.config, exp_config, self.connections)
-        sleep(args.runtime*2)
+        sleep(args.runtime*3)
 
         # Stop all executions
         self.stop_connection_execution()

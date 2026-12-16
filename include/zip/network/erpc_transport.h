@@ -79,8 +79,42 @@ public:
     [[nodiscard]] const std::string& endpoint_id() const override;
 
 private:
+
+    /** Completion for the request in flight, run from the event loop. */
+    static void request_complete(void* context, void* tag);
+
+    /**
+     * Send a message without waiting for it to be delivered.
+     *
+     * @param message the message to send
+     * @param length  the length of the message
+     */
+    void send_async(const void* message, unsigned long length);
+
+    /**
+     * Wait for the request in flight on this endpoint, if any.
+     *
+     * @return whether the message of that request was delivered
+     */
+    bool wait_for_pending();
+
     std::string endpoint_id_;
     uint8_t remote_rpc_id_;
+
+    /**
+     * State of the request in flight on this endpoint.
+     *
+     * NOTE: only one request is ever in flight on an endpoint, as eRPC does
+     *       not order the requests that are in flight at the same time, and
+     *       the streams carried over these endpoints are order sensitive.
+     */
+    bool pending_ = false;
+    bool pending_delivered_ = false;
+    std::atomic<bool> pending_complete_ = false;
+    erpc::MsgBuffer pending_request_;
+    erpc::MsgBuffer pending_response_;
+    erpc::Rpc<erpc::CTransport>* pending_rpc_ = nullptr;
+
 };
 
 /**

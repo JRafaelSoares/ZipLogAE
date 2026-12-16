@@ -62,6 +62,10 @@ client_id_(client_id), shard_id_(shard_id), failures_(failures), manager_(manage
 
 }
 
+void client::wait_until_ready() {
+    start_.wait(false, std::memory_order_acquire);
+}
+
 void client::stop() {
     // set the stop signal and wait for the thread
     stop_.store(true, std::memory_order_relaxed);
@@ -189,13 +193,6 @@ void client::loop(std::string order, std::set<std::string> servers) {
     order_ = transport_->create_send_endpoint(ip, port, network::ORDER_SERVER_OFFSET+1);
     ZIP_ASSERT_NOT_NULL(order_.get(), "failed to create ordering control endpoint");
 
-    // start the execution of processing threads
-    start_.store(true, std::memory_order_release);
-    start_.notify_all();
-
-    // wait until we're allowed to start executing
-    start_.wait(false, std::memory_order_acquire);
-
     // state of whether to continue the processing loop
     bool stopped = false, end = false;
 
@@ -247,6 +244,13 @@ void client::loop(std::string order, std::set<std::string> servers) {
         // check if we need to switch to the next epoch
         auto now = std::chrono::high_resolution_clock::now();
         if (!stopped && !epochs.empty() && epochs.front().begin <= now) {
+            // this client has no slots to send into until its first epoch has
+            // begun, so that is the point at which it becomes ready
+            if (!start_.load(std::memory_order_relaxed)) {
+                start_.store(true, std::memory_order_release);
+                start_.notify_all();
+            }
+
             // switch to the next epoch
             current = epochs.front();
             epochs.pop_front();

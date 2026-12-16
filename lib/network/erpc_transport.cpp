@@ -50,18 +50,6 @@ uint8_t erpc_transport_factory::erpc_value_;
 
 namespace {
 
-// Structure used to wait for completion of native RPC requests
-struct native_rpc_waiter {
-    std::atomic<bool> complete {false};
-};
-
-// Completion callback for native RPC requests. Sets the waiter flag to signal
-// that the RPC request has been completed.
-void native_rpc_cont([[maybe_unused]] void* context, void* tag) {
-    auto* waiter = static_cast<native_rpc_waiter*>(tag);
-    waiter->complete.store(true, std::memory_order_release);
-}
-
 // eRPC request type ID for ZipLog native messages
 constexpr uint8_t kZiplogReqType = ZIPLOG_REQUEST_TYPE;
 // Timeout in milliseconds for native RPC requests
@@ -162,58 +150,6 @@ void native_req_handler(erpc::ReqHandle* req_handle, [[maybe_unused]] void* cont
     erpc::Rpc<erpc::CTransport>::resize_msg_buffer(&resp, kNativeAckSize);
     std::memcpy(resp.buf_, &ack, sizeof(ack));
     rpc_instance->enqueue_response(req_handle, &resp);
-}
-
-// Send a native message via eRPC to a remote endpoint.
-// The remote rpc-id selects the destination thread directly; the wire header
-// only records payload length for validation.
-bool send_native_request(const std::string& endpoint_id, void* send_buf, unsigned long send_length, uint8_t remote_rpc_id) {
-    const auto session = erpc_transport_factory::get_or_create_session(endpoint_id, remote_rpc_id);
-    if (session < 0 || erpc_transport_factory::rpc_ == nullptr) {
-        return false;
-    }
-
-    const auto total_size = kNativeHeaderSize + send_length;
-    auto req = erpc_transport_factory::rpc_->alloc_msg_buffer_or_die(total_size);
-    auto resp = erpc_transport_factory::rpc_->alloc_msg_buffer_or_die(kNativeAckSize);
-
-    native_wire_header header {
-        .payload_length = static_cast<uint32_t>(send_length)
-    };
-    write_native_wire_header(req.buf_, header.payload_length);
-
-    if (send_length > 0) {
-        std::memcpy(reinterpret_cast<uint8_t*>(req.buf_) + kNativeHeaderSize, send_buf, send_length);
-    }
-
-    erpc::Rpc<erpc::CTransport>::resize_msg_buffer(&req, total_size);
-
-
-    native_rpc_waiter waiter;
-    erpc_transport_factory::rpc_->enqueue_request(
-        session,
-        kZiplogReqType,
-        &req,
-        &resp,
-        native_rpc_cont,
-        &waiter
-    );
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kNativeRequestTimeoutMs);
-    while (!waiter.complete.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-        erpc_transport_factory::run_event_loop_once();
-    }
-
-    bool delivered = false;
-    if (waiter.complete.load(std::memory_order_acquire) && resp.get_data_size() >= sizeof(uint32_t)) {
-        uint32_t ack = 0;
-        std::memcpy(&ack, resp.buf_, sizeof(ack));
-        delivered = (ack == 1);
-    }
-
-    erpc_transport_factory::rpc_->free_msg_buffer(resp);
-    erpc_transport_factory::rpc_->free_msg_buffer(req);
-    return delivered;
 }
 
 } // namespace
@@ -365,23 +301,137 @@ erpc_send_endpoint::erpc_send_endpoint(std::string endpoint_id, uint8_t remote_r
     erpc_transport_factory::rpc_use_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Destructor: Clean up and decrement the reference count
+// Destructor: drain the request in flight, as its completion refers to this
+// object, and decrement the reference count
 erpc_send_endpoint::~erpc_send_endpoint() {
+    wait_for_pending();
     erpc_transport_factory::rpc_use_count_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// Completion of the request in flight. This runs from the event loop of the
+// thread that sent it, so the response can be inspected here and the buffers
+// released by whoever waits for the request.
+void erpc_send_endpoint::request_complete([[maybe_unused]] void* context, void* tag) {
+    auto* endpoint = static_cast<erpc_send_endpoint*>(tag);
+
+    uint32_t ack = 0;
+    if (endpoint->pending_response_.get_data_size() >= sizeof(ack)) {
+        std::memcpy(&ack, endpoint->pending_response_.buf_, sizeof(ack));
+    }
+
+    endpoint->pending_delivered_ = (ack == 1);
+    endpoint->pending_complete_.store(true, std::memory_order_release);
+}
+
+// Wait for the request in flight on this endpoint to complete, if there is one
+bool erpc_send_endpoint::wait_for_pending() {
+    if (!pending_) {
+        return true;
+    }
+
+    // an endpoint can be handed from one thread to another --- the storage
+    // hand shakes with a client on its accept thread and then acks that
+    // client's appends on another --- and only the thread that owns the Rpc of
+    // a request can drive it, so the completion is only pumped when it is ours
+    const auto ours = (pending_rpc_ != nullptr && pending_rpc_ == erpc_transport_factory::rpc_);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kNativeRequestTimeoutMs);
+    while (!pending_complete_.load(std::memory_order_acquire)) {
+        if (!transport_factory::is_running() || std::chrono::steady_clock::now() >= deadline) break;
+
+        if (ours) erpc_transport_factory::run_event_loop_once();
+        else zip::util::relax();
+    }
+
+    // the transport still owns the buffers of a request that has not completed,
+    // so they can neither be released nor handed out again: leave the request
+    // pending, which keeps them out of circulation for good
+    if (!pending_complete_.load(std::memory_order_acquire)) {
+        logger.error("Timed out waiting for a message to ", endpoint_id_, " to be delivered");
+        return false;
+    }
+
+    // the buffers were taken from the Rpc of the thread that sent the request,
+    // and that is the only one that may give them back --- for the handful of
+    // requests sent from another thread they are left alone instead
+    if (ours) {
+        pending_rpc_->free_msg_buffer(pending_response_);
+        pending_rpc_->free_msg_buffer(pending_request_);
+    }
+
+    pending_ = false;
+    pending_rpc_ = nullptr;
+
+    // the reply of a message is a message of its own, so a send cannot report
+    // this to its caller: the failure belongs to the message before it
+    if (!pending_delivered_) {
+        logger.error("The remote side of ", endpoint_id_, " did not accept a message");
+    }
+
+    return pending_delivered_;
+}
+
+// Send a message to the remote endpoint without waiting for it to be delivered.
+//
+// The reply of a ZipLog message travels as a message of its own in the opposite
+// direction, so waiting for the transport to complete this request here would
+// put a full round trip in front of every message, and a second one in front of
+// its reply. The caller is free to carry on; the request goes out on the next
+// turn of the event loop.
+void erpc_send_endpoint::send_async(const void* message, unsigned long length) {
+    // eRPC does not order the requests that are in flight at the same time, and
+    // the streams carried over these endpoints are order sensitive: a client's
+    // appends advance its slots one after the other, and both the appends acks
+    // and the log entries are discarded by the receiver once a later GSN has
+    // been delivered. So the previous message has to be out before the next.
+    if (!wait_for_pending() && pending_) {
+        throw std::runtime_error("native eRPC send failed for endpoint " + endpoint_id_);
+    }
+
+    const auto session = erpc_transport_factory::get_or_create_session(endpoint_id_, remote_rpc_id_);
+    if (session < 0 || erpc_transport_factory::rpc_ == nullptr) {
+        throw std::runtime_error("native eRPC send failed for endpoint " + endpoint_id_);
+    }
+
+    // the message is copied into the request, so the caller's buffer is free to
+    // be reused as soon as this returns
+    const auto total_size = kNativeHeaderSize + length;
+    pending_rpc_ = erpc_transport_factory::rpc_;
+    pending_request_ = pending_rpc_->alloc_msg_buffer_or_die(total_size);
+    pending_response_ = pending_rpc_->alloc_msg_buffer_or_die(kNativeAckSize);
+
+    write_native_wire_header(pending_request_.buf_, static_cast<uint32_t>(length));
+    if (length > 0) {
+        std::memcpy(reinterpret_cast<uint8_t*>(pending_request_.buf_) + kNativeHeaderSize, message, length);
+    }
+    erpc::Rpc<erpc::CTransport>::resize_msg_buffer(&pending_request_, total_size);
+
+    pending_delivered_ = false;
+    pending_complete_.store(false, std::memory_order_release);
+    pending_ = true;
+
+    pending_rpc_->enqueue_request(
+        session,
+        kZiplogReqType,
+        &pending_request_,
+        &pending_response_,
+        &erpc_send_endpoint::request_complete,
+        this
+    );
+
+    // put the request on the wire now rather than leaving it queued until the
+    // owning thread next polls its receive endpoint
+    pending_rpc_->run_event_loop_once();
 }
 
 // Send a message to the remote endpoint without waiting for a response
 void erpc_send_endpoint::send(void* message, unsigned long length) {
-    if (!send_native_request(endpoint_id_, message, length, remote_rpc_id_)) {
-        throw std::runtime_error("native eRPC send failed for endpoint " + endpoint_id_);
-    }
+    send_async(message, length);
 }
 
 // Send a message from a buffer to the remote endpoint without waiting for a response
 void erpc_send_endpoint::send(buffer& buf, unsigned long length) {
-    if (!send_native_request(endpoint_id_, buf.buffer_, length, remote_rpc_id_)) {
-        throw std::runtime_error("native eRPC send failed for endpoint " + endpoint_id_);
-    }
+    send_async(buf.buffer_, length);
 }
 
 // Send a request and wait for a reply via a separate receive endpoint
@@ -392,9 +442,13 @@ unsigned long erpc_send_endpoint::request_reply(
     buffer& recv_buf,
     recv_endpoint& recv_ep
 ) {
-    if (!send_native_request(endpoint_id_, send_buf, send_length, remote_rpc_id_)) {
+    // this is used to hand shake, where there is nothing to overlap with and
+    // the reply is only worth waiting for once the message has been delivered
+    send_async(send_buf, send_length);
+    if (!wait_for_pending()) {
         throw std::runtime_error("native eRPC request/reply failed for endpoint " + endpoint_id_);
     }
+
     // Preserve ZipLog semantics: transport-level completion is followed by
     // application-level response reception.
     return recv_ep.blocking_recv(recv_buf);

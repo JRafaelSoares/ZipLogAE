@@ -126,6 +126,17 @@ def start_producer_consumer(deployment_config, config, exp_config, connections):
         "--failures" : config["failures"]
     }
 
+    # the producer and consumer loops spin: pin them if the config says where,
+    # otherwise they compete with the client and subscriber loops for a CPU
+    for cpu in ["producer_cpu", "consumer_cpu"]:
+        if cpu in config["pc"]:
+            flags[f"--{cpu}"] = config["pc"][cpu]
+
+    # how many requests the producer keeps in flight, left to the producer's
+    # default if unset --- one gives a closed loop
+    if "outstanding" in config["pc"]:
+        flags["--outstanding"] = config["pc"]["outstanding"]
+
     command = f"cd {zip_dir} && echo 2048 | sudo tee /proc/sys/vm/nr_hugepages && sudo ./build/out/apps/pc/pc "
 
     for f, v in flags.items():

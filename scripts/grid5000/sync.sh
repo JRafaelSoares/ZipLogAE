@@ -5,4 +5,4 @@ if [ -z "$1" ]; then
 	exit 1
 fi
 
-rsync -av --exclude deps --exclude .git --exclude .idea --exclude .venv --exclude cmake-build-docker --exclude .github/ . $1.g5k:~/ZipPaper/NextGenZipLog/
+rsync -av --exclude build --exclude deps --exclude .git --exclude .idea --exclude .venv --exclude cmake-build-docker --exclude .github/ . $1.g5k:~/ZipPaper/ziperpc/
